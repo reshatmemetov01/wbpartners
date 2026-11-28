@@ -371,3 +371,35 @@ def test_pdf_skips_missing_box_sticker():
     two = build_pdf([item, {**item, "box_png": None}])
     count = lambda b: b.count(b"/Type /Page\n") + b.count(b"/Type /Page ")
     assert count(two) - count(one) == 2  # второй заказ той же поставки: без стикера грузоместа
+
+
+@pytest.mark.asyncio
+async def test_create_missing_boxes_one_per_supply_and_reports_wb_error(monkeypatch):
+    import wbbot.service as service
+    from wbbot.service import create_missing_boxes
+
+    monkeypatch.setattr(service, "BOX_RETRY_DELAY", 0)
+
+    class BoxWB:
+        def __init__(self):
+            self.created = []
+
+        async def create_box(self, sid):
+            if sid == "BAD":
+                raise WBError('POST trbx -> 400: {"code":"SupplyNotForPickupPoint"}', 400)
+            self.created.append(sid)
+            return f"TRBX-{sid}"
+
+    db = Db(":memory:")
+    for oid, sid, trbx in ((1, "S1", None), (2, "S1", None), (3, "BAD", None), (4, "S4", "T4")):
+        db.ensure(oid, "A", "1")
+        db.set_supply(oid, sid)
+        db.set_added(oid)
+        if trbx:
+            db.set_trbx(oid, trbx)
+    wb = BoxWB()
+    created, errors = await create_missing_boxes(wb, db)
+    assert created == 1 and wb.created == ["S1"]  # одно грузоместо на поставку с двумя заказами
+    assert db.get(1)["trbx_id"] == db.get(2)["trbx_id"] == "TRBX-S1" and db.get(4)["trbx_id"] == "T4"
+    assert len(errors) == 1 and "#3 (BAD)" in errors[0] and "SupplyNotForPickupPoint" in errors[0]
+    assert db.get(3)["trbx_id"] is None

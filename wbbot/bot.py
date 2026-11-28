@@ -10,6 +10,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
+    BotCommand,
     BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
@@ -23,7 +24,7 @@ from .config import AccountConfig, Config, load_config
 from .crypto import Crypto, load_crypto, token_hash
 from .db import Db
 from .pdf import build_pdf
-from .service import deliver_all, ensure_box, import_assembling, move_to_assembly, refresh_assembling, seed_legacy_stores
+from .service import create_missing_boxes, deliver_all, ensure_box, import_assembling, move_to_assembly, refresh_assembling, seed_legacy_stores
 from .wb import WBClient, WBError
 
 BTN_STORE, BTN_ASSEMBLY = "Мой магазин", "На сборке"
@@ -372,12 +373,46 @@ def build_router(
                 )
                 buttons.append([(f"Получить стикеры{suffix}", f"stickers:{acc.id}")])
                 buttons.append([(f"Передать в доставку{suffix}" if multi else "Передать все в доставку", f"deliver_ask:{acc.id}")])
+            no_box = len({x["supply_id"] for x in rows if not x["trbx_id"]})
+            if no_box:
+                buttons.append([(f"📦 Создать грузоместа ({no_box}){suffix}", f"boxes:{acc.id}")])
             buttons.append([(f"🔄 Найти заказы на сборке в WB{suffix}", f"scan:{acc.id}")])
         text = ("На сборке:\n" + "\n\n".join(parts)) if parts else (
             "В списке бота ничего нет.\n\nЕсли заказы переносили на сборку раньше (до переезда бота "
             "или в кабинете WB), нажмите «Найти заказы на сборке в WB»."
         )
         await target.answer(text[:4000], reply_markup=ikb(*buttons))
+
+    async def run_boxes(target: Message, tg_id: int, only: str | None = None):
+        """Повторное создание грузомест по всем магазинам пользователя (или одному)."""
+        accounts = user_accounts(tg_id)
+        if not accounts:
+            return await target.answer(NO_STORES, reply_markup=ikb([("Привязать магазин", "bind")]))
+        multi = len(accounts) > 1
+        for acc in pick(accounts, only or "*"):
+            h = heading(acc, multi)
+            if not any(not x["trbx_id"] for x in db.assembling(acc.id)):
+                await target.answer(f"{h}Все заказы на сборке уже с грузоместами.")
+                continue
+            await target.answer(f"{h}Создаю грузоместа…")
+            created, errors = await create_missing_boxes(acc.wb, db, acc.id)
+            msg = f"{h}Грузоместа созданы для поставок: {created}"
+            if errors:
+                msg += "\nНе удалось (ответ WB):\n" + "\n".join(errors)[:3000]
+            await target.answer(msg)
+
+    @r.message(Command("boxes"))
+    async def boxes_cmd(m: Message, state: FSMContext):
+        await state.clear()
+        await run_boxes(m, m.from_user.id)
+
+    @r.callback_query(F.data.startswith("boxes:"))
+    async def boxes_btn(cb: CallbackQuery):
+        acc_id = cb.data.split(":")[1]
+        if acc_id not in user_accounts(cb.from_user.id):
+            return await cb.answer("Магазин не найден", show_alert=True)
+        await cb.answer()
+        await run_boxes(cb.message, cb.from_user.id, acc_id)
 
     @r.callback_query(F.data.startswith("scan:"))
     async def scan(cb: CallbackQuery):
@@ -531,6 +566,13 @@ async def main() -> None:
     dp = Dispatcher()
     dp.include_router(router)
     try:
+        await bot.set_my_commands(
+            [
+                BotCommand(command="start", description="Главное меню"),
+                BotCommand(command="boxes", description="Повторно создать грузоместа"),
+                BotCommand(command="help", description="Помощь"),
+            ]
+        )
         await dp.start_polling(bot)
     finally:
         for c in all_clients():

@@ -18,11 +18,11 @@ def order_sku(order: dict) -> str:
 BOX_RETRY_DELAY = 2.0  # сек: свежесозданная поставка может появиться у WB не сразу
 
 
-async def ensure_box(wb: WBClient, db: Db, order_id: int) -> str | None:
+async def ensure_box(wb: WBClient, db: Db, order_id: int, errors: list[str] | None = None) -> str | None:
     """Грузоместо заказа: из базы, иначе создаёт одно в его поставке (с одним повтором при 404).
 
     Возвращает None, если WB грузоместо не создал: это не мешает сборке и передаче в доставку,
-    просто в PDF не будет стикера грузоместа.
+    просто в PDF не будет стикера грузоместа. Текст ошибки WB добавляется в errors, если он передан.
     """
     row = db.get(order_id)
     if row["trbx_id"]:
@@ -34,10 +34,35 @@ async def ensure_box(wb: WBClient, db: Db, order_id: int) -> str | None:
             if e.status == 404 and attempt == 1:
                 await asyncio.sleep(BOX_RETRY_DELAY)
                 continue
+            if errors is not None:
+                errors.append(str(e))
             return None
         db.set_trbx(order_id, trbx)
         return trbx
     return None
+
+
+async def create_missing_boxes(wb: WBClient, db: Db, account: str | None = None) -> tuple[int, list[str]]:
+    """Повторно создаёт грузоместа для заказов на сборке, у которых их нет (одно на поставку).
+
+    Возвращает число поставок, где грузоместо создано, и ошибки WB по остальным.
+    """
+    by_supply: dict[str, list] = {}
+    for r in db.assembling(account):
+        if not r["trbx_id"]:
+            by_supply.setdefault(r["supply_id"], []).append(r["order_id"])
+    created, errors = 0, []
+    for sid, order_ids in by_supply.items():
+        errs: list[str] = []
+        trbx = await ensure_box(wb, db, order_ids[0], errs)
+        if not trbx:
+            label = ", ".join(f"#{i}" for i in order_ids)
+            errors.append(f"{label} ({sid}): {errs[-1] if errs else 'WB не создал грузоместо'}")
+            continue
+        for oid in order_ids[1:]:  # остальные заказы этой поставки — в то же грузоместо
+            db.set_trbx(oid, trbx)
+        created += 1
+    return created, errors
 
 
 async def move_to_assembly(wb: WBClient, db: Db, order: dict, account: str = "1") -> str | None:
