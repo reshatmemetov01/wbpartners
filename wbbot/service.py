@@ -1,3 +1,5 @@
+import asyncio
+
 from .config import AccountConfig
 from .crypto import Crypto, token_hash
 from .db import Db
@@ -13,11 +15,37 @@ def order_sku(order: dict) -> str:
     return str(skus[0]) if skus else ""
 
 
-async def move_to_assembly(wb: WBClient, db: Db, order: dict, account: str = "1") -> str:
+BOX_RETRY_DELAY = 2.0  # сек: свежесозданная поставка может появиться у WB не сразу
+
+
+async def ensure_box(wb: WBClient, db: Db, order_id: int) -> str | None:
+    """Грузоместо заказа: из базы, иначе создаёт одно в его поставке (с одним повтором при 404).
+
+    Возвращает None, если WB грузоместо не создал: это не мешает сборке и передаче в доставку,
+    просто в PDF не будет стикера грузоместа.
+    """
+    row = db.get(order_id)
+    if row["trbx_id"]:
+        return row["trbx_id"]
+    for attempt in (1, 2):
+        try:
+            trbx = await wb.create_box(row["supply_id"])
+        except WBError as e:
+            if e.status == 404 and attempt == 1:
+                await asyncio.sleep(BOX_RETRY_DELAY)
+                continue
+            return None
+        db.set_trbx(order_id, trbx)
+        return trbx
+    return None
+
+
+async def move_to_assembly(wb: WBClient, db: Db, order: dict, account: str = "1") -> str | None:
     """Создаёт поставку (имя = артикул), кладёт в неё заказ и создаёт 1 грузоместо.
 
     Каждый шаг фиксируется в БД, поэтому повторный вызов после сбоя
     продолжает с места остановки и не плодит дубли поставок.
+    Возвращает предупреждение, если не удалось создать грузоместо (заказ при этом уже на сборке).
     """
     oid = order["id"]
     db.ensure(oid, order_article(order), order_sku(order), account)
@@ -39,9 +67,9 @@ async def move_to_assembly(wb: WBClient, db: Db, order: dict, account: str = "1"
             db.set_added(oid)
             row = db.get(oid)
         break
-    if not row["trbx_id"]:
-        db.set_trbx(oid, await wb.create_box(row["supply_id"]))
-    return db.get(oid)["supply_id"]
+    if not await ensure_box(wb, db, oid):
+        return f"#{oid} ({row['supply_id']}): WB не создал грузоместо — заказ на сборке, стикер грузоместа не будет"
+    return None
 
 
 LEFT_ASSEMBLY = {"complete", "cancel"}
@@ -121,20 +149,20 @@ async def import_assembling(wb: WBClient, db: Db, account: str = "1") -> tuple[i
     added, errors, boxes = 0, [], {}
     for o in orders:
         sid = o["supplyId"]
-        if sid not in boxes:
-            try:
-                found = await wb.supply_boxes(sid)
-                boxes[sid] = found[0] if found else await wb.create_box(sid)
-            except WBError as e:
-                boxes[sid] = None
-                errors.append(f"{sid}: не удалось получить/создать грузоместо: {e}")
-        if not boxes[sid]:
-            continue
         oid = o["id"]
         db.ensure(oid, order_article(o), order_sku(o), account)
         db.set_supply(oid, sid)
         db.set_added(oid)
-        db.set_trbx(oid, boxes[sid])
+        if sid not in boxes:
+            try:
+                found = await wb.supply_boxes(sid)
+            except WBError:
+                found = []
+            boxes[sid] = found[0] if found else await ensure_box(wb, db, oid)
+            if not boxes[sid]:
+                errors.append(f"{sid}: WB не создал грузоместо — стикера грузоместа не будет")
+        if boxes[sid]:
+            db.set_trbx(oid, boxes[sid])
         added += 1
     return added, errors
 

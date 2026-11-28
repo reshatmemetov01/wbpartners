@@ -50,12 +50,51 @@ async def test_move_creates_supply_named_by_article():
 
 
 @pytest.mark.asyncio
-async def test_retry_after_failure_does_not_duplicate_supply():
+async def test_box_failure_does_not_block_assembly_and_is_retried_later():
+    from wbbot.service import ensure_box
+
     wb, db = FakeWB(fail_box_once=True), Db(":memory:")
-    with pytest.raises(WBError):
-        await move_to_assembly(wb, db, ORDER)
-    await move_to_assembly(wb, db, ORDER)
+    warn = await move_to_assembly(wb, db, ORDER)
+    assert warn and "грузоместо" in warn
+    # заказ уже на сборке и виден в списке, хоть и без грузоместа
+    (row,) = db.assembling()
+    assert row["supply_id"] == "WB-GI-1" and row["trbx_id"] is None
+    # позже (например, при получении стикеров) грузоместо создаётся, поставка не дублируется
+    assert await ensure_box(wb, db, 5) == "TRBX-1"
     assert [c[0] for c in wb.calls] == ["supply", "add", "box"]
+
+
+@pytest.mark.asyncio
+async def test_box_404_is_retried_once(monkeypatch):
+    import wbbot.service as service
+
+    monkeypatch.setattr(service, "BOX_RETRY_DELAY", 0)
+
+    class Lagging(FakeWB):
+        def __init__(self, fails):
+            super().__init__()
+            self.fails = fails
+
+        async def create_box(self, s):
+            if self.fails:
+                self.fails -= 1
+                raise WBError('404: {"code":"NotFound"}', 404)
+            return await super().create_box(s)
+
+    wb, db = Lagging(fails=1), Db(":memory:")
+    assert await move_to_assembly(wb, db, ORDER) is None and db.get(5)["trbx_id"] == "TRBX-1"
+    wb, db = Lagging(fails=5), Db(":memory:")
+    assert await move_to_assembly(wb, db, ORDER) and db.get(5)["trbx_id"] is None
+
+
+def test_orders_without_box_are_listed():
+    db = Db(":memory:")
+    db.ensure(1, "A", "1")
+    db.set_supply(1, "S1")
+    db.set_added(1)  # грузоместо не создано
+    db.ensure(2, "B", "1")
+    db.set_supply(2, "S2")  # в поставку ещё не добавлен — не на сборке
+    assert [r["order_id"] for r in db.assembling()] == [1]
 
 
 def test_pdf_has_three_pages_per_supply():

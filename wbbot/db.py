@@ -69,11 +69,11 @@ class Db:
         self._c.commit()
 
     def assembling(self, account: str | None = None) -> list[sqlite3.Row]:
-        """Заказы, полностью перенесённые на сборку (поставка + заказ + грузоместо).
+        """Заказы на сборке: поставка создана и заказ в неё добавлен (грузоместо — по возможности).
 
         account — только заказы этого аккаунта; None — всех.
         """
-        sql = "SELECT * FROM items WHERE added=1 AND trbx_id IS NOT NULL"
+        sql = "SELECT * FROM items WHERE added=1"
         args: tuple = ()
         if account is not None:
             sql, args = sql + " AND account=?", (account,)

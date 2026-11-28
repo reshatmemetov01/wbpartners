@@ -23,7 +23,7 @@ from .config import AccountConfig, Config, load_config
 from .crypto import Crypto, load_crypto, token_hash
 from .db import Db
 from .pdf import build_pdf
-from .service import deliver_all, import_assembling, move_to_assembly, refresh_assembling, seed_legacy_stores
+from .service import deliver_all, ensure_box, import_assembling, move_to_assembly, refresh_assembling, seed_legacy_stores
 from .wb import WBClient, WBError
 
 BTN_STORE, BTN_ASSEMBLY = "Мой магазин", "На сборке"
@@ -320,16 +320,20 @@ def build_router(
                 continue
             if only is not None:
                 items = [o for o in items if o["id"] == only]
-            ok, errors = 0, []
+            ok, errors, warns = 0, [], []
             for o in items:
                 try:
-                    await move_to_assembly(acc.wb, db, o, acc.id)
+                    warn = await move_to_assembly(acc.wb, db, o, acc.id)
                     ok += 1
+                    if warn:
+                        warns.append(warn)
                 except WBError as e:
                     errors.append(f"#{o['id']}: {e}")
             msg = f"{heading(acc, multi)}Перенесено на сборку: {ok}"
+            if warns:
+                msg += "\nБез грузоместа:\n" + "\n".join(warns)[:1500]
             if errors:
-                msg += "\nОшибки:\n" + "\n".join(errors)[:3000]
+                msg += "\nОшибки:\n" + "\n".join(errors)[:2000]
             await cb.message.answer(msg)
 
     @r.callback_query(F.data.startswith("move_all:"))
@@ -360,7 +364,11 @@ def build_router(
             if rows:
                 parts.append(
                     heading(acc, multi)
-                    + "\n".join(f"{x['article']} · заказ #{x['order_id']} · {x['supply_id']}" for x in rows)
+                    + "\n".join(
+                        f"{x['article']} · заказ #{x['order_id']} · {x['supply_id']}"
+                        + ("" if x["trbx_id"] else " · без грузоместа")
+                        for x in rows
+                    )
                 )
                 buttons.append([(f"Получить стикеры{suffix}", f"stickers:{acc.id}")])
                 buttons.append([(f"Передать в доставку{suffix}" if multi else "Передать все в доставку", f"deliver_ask:{acc.id}")])
@@ -449,6 +457,16 @@ def build_router(
         except WBError:
             return "", "не удалось получить имя продавца (лимит WB), на стикере его не будет."
 
+    async def box_png(acc: Account, x, seen_supplies: set, warns: list) -> bytes | None:
+        """Стикер грузоместа — один на поставку; если грузоместа нет, пробует создать его сейчас."""
+        if x["supply_id"] in seen_supplies:
+            return None
+        trbx = x["trbx_id"] or await ensure_box(acc.wb, db, x["order_id"])
+        if not trbx:
+            warns.append(f"#{x['order_id']} ({x['supply_id']}): WB не создал грузоместо — его стикера нет в PDF")
+            return None
+        return await acc.wb.box_sticker(x["supply_id"], trbx)
+
     @r.callback_query(F.data.startswith("stickers:"))
     async def stickers(cb: CallbackQuery):
         accounts = user_accounts(cb.from_user.id)
@@ -482,9 +500,7 @@ def build_router(
                         "sku": x["sku"],
                         "article": x["article"],
                         "info": {**info_cache[key], "seller": seller},
-                        "box_png": None
-                        if x["supply_id"] in seen_supplies
-                        else await acc.wb.box_sticker(x["supply_id"], x["trbx_id"]),
+                        "box_png": await box_png(acc, x, seen_supplies, warns),
                     }
                 )
                 seen_supplies.add(x["supply_id"])
