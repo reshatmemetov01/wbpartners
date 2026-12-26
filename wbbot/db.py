@@ -48,6 +48,14 @@ class Db:
     def set_supply(self, order_id: int, supply_id: str) -> None:
         self._update(order_id, "supply_id", supply_id)
 
+    def replace_supply(self, order_id: int, supply_id: str) -> None:
+        """Use WB's current supply and discard a box ID from the previous supply."""
+        self._c.execute(
+            "UPDATE items SET supply_id=?, trbx_id=NULL, added=1 WHERE order_id=?",
+            (supply_id, order_id),
+        )
+        self._c.commit()
+
     def reset_supply(self, order_id: int) -> None:
         self._c.execute(
             "UPDATE items SET supply_id=NULL, added=0, trbx_id=NULL WHERE order_id=?", (order_id,)
@@ -127,3 +135,4 @@ class Db:
             self._c.execute("DELETE FROM items WHERE account=?", (str(store_id),))
         self._c.commit()
         return bool(cur.rowcount)
+

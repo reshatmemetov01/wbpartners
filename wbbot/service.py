@@ -162,33 +162,49 @@ async def deliver_all(
 
 
 async def import_assembling(wb: WBClient, db: Db, account: str = "1") -> tuple[int, list[str]]:
-    """Находит в WB заказы, которые уже на сборке (в поставке, статус confirm), и добавляет их
-    в список «На сборке» бота — например, после переезда на новую базу или если заказы
-    переносили на сборку в кабинете WB. Если в поставке нет грузоместа, создаёт одно.
+    """Синхронизирует заказы confirm и их текущие поставки из WB с локальным списком.
+
+    Повторный запуск также исправляет устаревшие supplyId/trbxId у уже известных заказов.
     """
-    orders = [o for o in await wb.orders_since(30) if o.get("supplyId") and db.get(o["id"]) is None]
+    orders = [o for o in await wb.orders_since(30) if o.get("supplyId")]
     if not orders:
         return 0, []
     statuses = await wb.orders_status([o["id"] for o in orders])
     orders = [o for o in orders if statuses.get(o["id"]) == "confirm"]
-    added, errors, boxes = 0, [], {}
+    added, errors, by_supply = 0, [], {}
     for o in orders:
         sid = o["supplyId"]
         oid = o["id"]
-        db.ensure(oid, order_article(o), order_sku(o), account)
-        db.set_supply(oid, sid)
+        row = db.get(oid)
+        if row is not None and row["account"] != account:
+            # Order IDs are scoped to a seller account; don't overwrite another account's row.
+            continue
+        if row is None:
+            db.ensure(oid, order_article(o), order_sku(o), account)
+            added += 1
+        elif row["supply_id"] != sid:
+            db.replace_supply(oid, sid)
         db.set_added(oid)
-        if sid not in boxes:
-            try:
-                found = await wb.supply_boxes(sid)
-            except WBError:
-                found = []
-            boxes[sid] = found[0] if found else await ensure_box(wb, db, oid)
-            if not boxes[sid]:
+        by_supply.setdefault(sid, []).append(oid)
+
+    for sid, order_ids in by_supply.items():
+        try:
+            found = await wb.supply_boxes(sid)
+        except WBError as e:
+            errors.append(f"{sid}: не удалось проверить грузоместа: {e}")
+            continue
+        trbx = found[0] if found else None
+        if not trbx:
+            # Clear stale IDs before attempting to create one for the current supply.
+            for oid in order_ids:
+                db.set_trbx(oid, "")
+            errs: list[str] = []
+            trbx = await ensure_box(wb, db, order_ids[0], errs)
+            if not trbx:
                 errors.append(f"{sid}: WB не создал грузоместо — стикера грузоместа не будет")
-        if boxes[sid]:
-            db.set_trbx(oid, boxes[sid])
-        added += 1
+                continue
+        for oid in order_ids:
+            db.set_trbx(oid, trbx)
     return added, errors
 
 
@@ -206,3 +222,4 @@ def seed_legacy_stores(db: Db, crypto: Crypto, admin_id: int | None, accounts: l
             shipping_type=a.shipping_type, shipping_days=a.shipping_days,
         )
     return len(accounts)
+
